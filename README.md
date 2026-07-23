@@ -19,7 +19,7 @@ This PowerShell script automates the setup and validation of permissions for onb
 
 ## Version Information
 
-- **Current version:** 1.2.7
+- **Current version:** 1.2.8
 - **Script files:** `Assign-AzureFinOpsRole.ps1` (and an identical `.txt` copy for environments that block `.ps1` downloads)
 - **Author:** Crayon (http://www.crayon.com)
 
@@ -71,11 +71,32 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 #### Microsoft Entra ID (Azure AD) Permissions
 
-- **Global Administrator** or **Application Administrator** role in Microsoft Entra ID
-- **Elevated access to Azure resources** must be enabled for Global Administrators:
+The operator running the script needs to be able to **(a)** create the app registration and **(b)** assign the Azure roles below. There are two supported paths:
+
+**Option A — Global Administrator (recommended)**
+
+- **Global Administrator** role in Microsoft Entra ID
+- **Elevated access to Azure resources** must be enabled:
   - Navigate to: Microsoft Entra ID → Properties → "Access management for Azure resources" → **Yes**
+  - This grants **User Access Administrator at the tenant root (`/`)**, which is what allows the script to assign the tenant-scoped **Reservations Reader** role (see note below).
   - Documentation: https://learn.microsoft.com/en-us/azure/role-based-access-control/elevate-access-global-admin?tabs=azure-portal
   - **Important:** Remove elevated access immediately after running the script
+
+**Option B — Application Administrator (+ Reservations Administrator)**
+
+- **Application Administrator** role in Microsoft Entra ID — this lets the operator create the app registration, but grants **no Azure RBAC** on its own.
+- Application Administrators **cannot** enable elevated access, so they must be granted the Azure roles the script assigns. One is easy to miss:
+  - **Reservations Administrator** at the tenant scope (`/providers/Microsoft.Capacity`) is **required as a supplement**.
+  - Reservations are a **tenant-level resource with their own RBAC**, separate from subscriptions and management groups. Without Reservations Administrator, the app is created and every other role assigns successfully, but the **Reservations Reader** assignment fails with an authorization error.
+  - This role must be granted by a Global Administrator (or someone with User Access Administrator at the tenant level). It can be assigned in the portal (**Reservations → select any reservation → Role Assignment → Roles**) or via PowerShell:
+
+    ```powershell
+    New-AzRoleAssignment -Scope "/providers/Microsoft.Capacity" -PrincipalId <operator-object-id> -RoleDefinitionName "Reservations Administrator"
+    ```
+
+  - Reference: https://learn.microsoft.com/en-us/azure/cost-management-billing/reservations/manage-reservations-rbac-powershell
+
+> **Why this only affects the Reservations Reader role:** all the other roles are assigned at the management group root or at billing scope, which the Global Admin elevated-access path (or an existing User Access Administrator assignment) already covers. The Reservations Reader role is the only one assigned at the separate `/providers/Microsoft.Capacity` tenant scope, so it is the single assignment that fails when the operator lacks tenant-level reservation rights.
 
 #### Azure RBAC Permissions
 
@@ -240,6 +261,27 @@ Copy the `C:\Modules` folder to the bastion host and import them. Alternatively,
 
 ---
 
+### Q: The Reservations Reader role assignment FAILED (not just validation) while every other role succeeded — what's wrong?
+
+**A:** This is almost always a **permissions** issue, not a propagation delay, and it typically happens when the operator is an **Application Administrator** rather than a Global Administrator with elevated access.
+
+Reservations are a **tenant-level resource with their own RBAC** under `/providers/Microsoft.Capacity`, separate from subscriptions and management groups. To assign the Reservations Reader role there, the operator needs tenant-level reservation rights:
+
+- A **Global Administrator** who enabled elevated access gets **User Access Administrator at the tenant root (`/`)**, which covers `/providers/Microsoft.Capacity` — so this path just works.
+- An **Application Administrator** has no such access and cannot self-elevate. They must be granted the **Reservations Administrator** role at the tenant scope as a supplement.
+
+Fix: have a Global Administrator (or a User Access Administrator at the tenant level) grant the operator the Reservations Administrator role, then re-run the role assignment. In the portal: **Reservations → select any reservation → Role Assignment → Roles**. Or via PowerShell:
+
+```powershell
+New-AzRoleAssignment -Scope "/providers/Microsoft.Capacity" -PrincipalId <operator-object-id> -RoleDefinitionName "Reservations Administrator"
+```
+
+If the app registration was already created and only Reservations Reader failed, you don't need to start over — just assign Reservations Reader to the service principal directly once the operator has the rights above (see the "missing roles shown in the summary table" question).
+
+See [Role Required → Microsoft Entra ID Permissions](#role-required) for the full breakdown of the two operator paths.
+
+---
+
 ### Q: The Savings Plan Reader role was "Skipped" — is that an error?
 
 **A:** No. The provider-level Savings Plan Reader role (`/providers/Microsoft.BillingBenefits`) is only supported on EA billing accounts. For MCA customers, savings plan data is accessible through the Cost Management Reader role, which is always assigned. This is expected behavior.
@@ -335,6 +377,14 @@ It **cannot** create, modify, or delete any Azure resources, subscriptions, or b
 ---
 
 ## Release Notes
+
+### Version 1.2.8
+
+#### Clear guidance when "Reservations Reader" fails (Application Administrator path)
+- Added targeted guidance to the failure handler for the **Reservations Reader** role — the one role assigned at the tenant-level `/providers/Microsoft.Capacity` scope
+- When it fails with an authorization error (typically because the operator onboarded as **Application Administrator** rather than Global Administrator), the script now explains *why* only this role failed and prints the exact `New-AzRoleAssignment` commands to (1) grant the operator the **Reservations Administrator** role and (2) re-assign Reservations Reader to the service principal — no need to start over
+- Reservations are a tenant-level resource with their own RBAC; a Global Admin reaches it via elevated access (User Access Administrator at root `/`), but an Application Admin must be supplemented with Reservations Administrator
+- Documented the two operator paths (Global Administrator vs Application Administrator + Reservations Administrator) in [Role Required](#role-required) and added a matching troubleshooting Q&A. Happy-path behavior is unchanged
 
 ### Version 1.2.7
 

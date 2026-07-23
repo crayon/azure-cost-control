@@ -1,6 +1,6 @@
 <#PSScriptInfo
 
-.VERSION 1.2.7
+.VERSION 1.2.8
 
 .AUTHOR Crayon. http://www.crayon.com
 
@@ -27,6 +27,7 @@ Change Log:
 1.2.5 - Removed the directory-role pre-flight check added in 1.2.4. The /me/memberOf-based check produced false negatives for several legitimate scenarios: PIM-activated roles (only some appear), roles assigned via group membership, custom directory roles, and tenants where Directory.Read.All scope was reduced. The actual New-AzADServicePrincipal call is the only reliable source of truth and the existing error handler already explains exactly which role is needed if it fails. Net effect: the script no longer blocks Global Admins (or any other valid role-holder) at pre-flight and just lets the real cmdlet decide.
 1.2.6 - Replaced the fixed 60-second validation wait (which caused false failures on tenants where RBAC propagation took longer) with a Wait-ForCondition polling helper. The validation step now waits a short 20s for propagation to begin, then each check (management group roles, Reservations Reader) polls and retries with backoff for up to 5 minutes, returning as soon as the role becomes effective. The management group role check, which was previously checked exactly once, now polls too. A successful Get-AzReservation returning 0 reservations is correctly treated as success rather than retried.
 1.2.7 - Fixed an infinite "Invalid selection" loop in the billing account picker on tenants with exactly one billing account. PowerShell unwraps a single-element array into a bare object, so $billingAccountValues.Count returned $null in Windows PowerShell 5.1; the validation check ($parsed -le $null) then rejected every input. Fetch-BillingAccounts now always returns an array (@(...)) and Select-BillingAccount normalizes its input and uses a cached count for the prompt and bounds check. Single-account tenants (the most common case) can now be onboarded.
+1.2.8 - Added targeted guidance when the "Reservations Reader" role assignment fails with an authorization error (the one role assigned at the tenant-level /providers/Microsoft.Capacity scope). This is the single assignment that fails when the operator onboarded via the Application Administrator path instead of Global Administrator, because reservations have their own tenant-level RBAC that Application Admins cannot reach without help. The failure handler now explains the cause and prints the exact New-AzRoleAssignment command to grant the operator the "Reservations Administrator" role and to re-assign "Reservations Reader" to the service principal - no need to start over. Documentation-only in behavior: no change to what roles are assigned on the happy path.
 #>
 # Requires -Modules Az
 $ErrorActionPreference = "Stop"
@@ -431,7 +432,7 @@ function Get-DetectedAgreementType {
 # ============================================================================
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  Crayon Azure Cost Control - Onboarding Script v1.2.7" -ForegroundColor Cyan
+Write-Host "  Crayon Azure Cost Control - Onboarding Script v1.2.8" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -1210,8 +1211,51 @@ try {
     Add-RoleAssignmentResult -RoleName "Reservations Reader" -Scope "Microsoft.Capacity" -Status "Success"
 }
 catch {
-    Write-Host "  [FAILED] Reservations Reader: $_" -ForegroundColor Red
-    Add-RoleAssignmentResult -RoleName "Reservations Reader" -Scope "Microsoft.Capacity" -Status "Failed" -Message "$_"
+    $resReaderError = "$_"
+    Write-Host "  [FAILED] Reservations Reader: $resReaderError" -ForegroundColor Red
+
+    # By far the most common cause of THIS specific assignment failing (while every
+    # other role succeeds) is that the operator lacks tenant-level reservation rights.
+    # Reservations are a tenant-level resource with their OWN RBAC under
+    # /providers/Microsoft.Capacity - separate from subscriptions and management groups.
+    # A Global Admin who enabled elevated access gets User Access Administrator at the
+    # tenant root (/), so they can assign here. An Application Administrator CANNOT
+    # self-elevate and must be granted the "Reservations Administrator" role first.
+    if ($resReaderError -like "*AuthorizationFailed*" -or
+        $resReaderError -like "*does not have authorization*" -or
+        $resReaderError -like "*not have permission*" -or
+        $resReaderError -like "*Forbidden*") {
+        Write-Host ""
+        Write-Host "  ----------------------------------------------------------------" -ForegroundColor Yellow
+        Write-Host "  HOW TO FIX 'Reservations Reader' (this role only):" -ForegroundColor Yellow
+        Write-Host "  ----------------------------------------------------------------" -ForegroundColor Yellow
+        Write-Host "  Reservations are a TENANT-LEVEL resource with their own RBAC" -ForegroundColor Yellow
+        Write-Host "  (scope /providers/Microsoft.Capacity), separate from subscriptions" -ForegroundColor Yellow
+        Write-Host "  and management groups. That is why every other role succeeded but" -ForegroundColor Yellow
+        Write-Host "  this one did not." -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "  - If you signed in as GLOBAL ADMINISTRATOR: enable elevated access" -ForegroundColor Yellow
+        Write-Host "    (Entra ID -> Properties -> 'Access management for Azure resources'" -ForegroundColor Yellow
+        Write-Host "    -> Yes), then Disconnect-AzAccount, close PowerShell, open a NEW" -ForegroundColor Yellow
+        Write-Host "    terminal and re-run so the token picks up the role." -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "  - If you signed in as APPLICATION ADMINISTRATOR: you cannot" -ForegroundColor Yellow
+        Write-Host "    self-elevate. A Global Admin (or a User Access Administrator at the" -ForegroundColor Yellow
+        Write-Host "    tenant level) must grant you the 'Reservations Administrator' role" -ForegroundColor Yellow
+        Write-Host "    at the tenant scope, then re-run this one assignment:" -ForegroundColor Yellow
+        Write-Host "      New-AzRoleAssignment -Scope '/providers/Microsoft.Capacity' -PrincipalId <your-object-id> -RoleDefinitionName 'Reservations Administrator'" -ForegroundColor White
+        Write-Host ""
+        Write-Host "  The app registration is already created - you do NOT need to start" -ForegroundColor Yellow
+        Write-Host "  over. Once you have the rights above, assign 'Reservations Reader'" -ForegroundColor Yellow
+        Write-Host "  to the service principal (AppId $appId) at the same scope:" -ForegroundColor Yellow
+        Write-Host "      New-AzRoleAssignment -Scope '/providers/Microsoft.Capacity' -ApplicationId $appId -RoleDefinitionName 'Reservations Reader'" -ForegroundColor White
+        Write-Host "  Docs: https://learn.microsoft.com/en-us/azure/cost-management-billing/reservations/manage-reservations-rbac-powershell" -ForegroundColor DarkGray
+        Write-Host "  ----------------------------------------------------------------" -ForegroundColor Yellow
+        Add-RoleAssignmentResult -RoleName "Reservations Reader" -Scope "Microsoft.Capacity" -Status "Failed" -Message "Authorization failed. Operator needs tenant-level reservation rights: Global Admin elevated access, or the 'Reservations Administrator' role for Application Administrators. See the [FAILED] guidance above / transcript log."
+    }
+    else {
+        Add-RoleAssignmentResult -RoleName "Reservations Reader" -Scope "Microsoft.Capacity" -Status "Failed" -Message "$resReaderError"
+    }
 }
 
 # --- Savings Plan Reader (provider-level) ---
