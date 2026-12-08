@@ -1,6 +1,6 @@
 <#PSScriptInfo
 
-.VERSION 1.2.8
+.VERSION 1.2.9
 
 .AUTHOR Crayon. http://www.crayon.com
 
@@ -28,6 +28,7 @@ Change Log:
 1.2.6 - Replaced the fixed 60-second validation wait (which caused false failures on tenants where RBAC propagation took longer) with a Wait-ForCondition polling helper. The validation step now waits a short 20s for propagation to begin, then each check (management group roles, Reservations Reader) polls and retries with backoff for up to 5 minutes, returning as soon as the role becomes effective. The management group role check, which was previously checked exactly once, now polls too. A successful Get-AzReservation returning 0 reservations is correctly treated as success rather than retried.
 1.2.7 - Fixed an infinite "Invalid selection" loop in the billing account picker on tenants with exactly one billing account. PowerShell unwraps a single-element array into a bare object, so $billingAccountValues.Count returned $null in Windows PowerShell 5.1; the validation check ($parsed -le $null) then rejected every input. Fetch-BillingAccounts now always returns an array (@(...)) and Select-BillingAccount normalizes its input and uses a cached count for the prompt and bounds check. Single-account tenants (the most common case) can now be onboarded.
 1.2.8 - Added targeted guidance when the "Reservations Reader" role assignment fails with an authorization error (the one role assigned at the tenant-level /providers/Microsoft.Capacity scope). This is the single assignment that fails when the operator onboarded via the Application Administrator path instead of Global Administrator, because reservations have their own tenant-level RBAC that Application Admins cannot reach without help. The failure handler now explains the cause and prints the exact New-AzRoleAssignment command to grant the operator the "Reservations Administrator" role and to re-assign "Reservations Reader" to the service principal - no need to start over. Documentation-only in behavior: no change to what roles are assigned on the happy path.
+1.2.9 - The billing account picker now always offers "[C] None of these - this tenant buys Azure through CSP". Previously the CSP option only appeared when billing accounts could not be fetched at all, so a CSP customer whose tenant still lists old (deactivated) EA/MCA billing accounts was forced to pick a dead account (wrong agreement type, failing Enrollment Reader / Billing Account Reader assignment) or abort. Choosing C takes the same path as the manual CSP choice (agreement type CSP, no billing role assignment). The picker also flags when none of the listed accounts is Active, and declining the "not Active" confirmation now returns to the picker instead of exiting.
 #>
 # Requires -Modules Az
 $ErrorActionPreference = "Stop"
@@ -374,39 +375,59 @@ function Select-BillingAccount {
         $index++
     }
 
-    # Loop until a valid selection is made
-    $selection = $null
-    while ($null -eq $selection) {
-        $userInput = Read-Host "  Select billing account to use (1-$accountCount)"
-        $parsed = 0
-        if ([int]::TryParse($userInput, [ref]$parsed) -and $parsed -ge 1 -and $parsed -le $accountCount) {
-            $selection = $billingAccountValues[$parsed - 1]
-        }
-        else {
-            Write-Host "  Invalid selection. Please enter a number between 1 and $accountCount." -ForegroundColor Red
-        }
-    }
-
-    $selectedAgreement = $selection.properties.agreementType
-    $selectedStatus    = $selection.properties.accountStatus
-
+    # NEW in 1.2.9: a CSP customer's billing account lives in the partner's tenant and
+    # is never listed here, but the customer tenant may still show old (deactivated)
+    # EA/MCA accounts. Always offer a way out so they are not forced onto a dead account.
+    Write-Host "  [C] None of these - this tenant buys Azure through a CSP partner" -ForegroundColor White
+    Write-Host "      No billing account role will be assigned; agreement type is set to CSP." -ForegroundColor DarkGray
     Write-Host ""
-    Write-Host "  Selected: $($selection.properties.displayName)" -ForegroundColor Green
-    Write-Host "  Agreement: $selectedAgreement | Status: $selectedStatus" -ForegroundColor Green
 
-    # Warn if the selected account is not Active - but allow the operator to override
-    # Warn if the selected account is not Active - but allow the operator to override
-    if ($selectedStatus -ne "Active") {
+    $activeCount = @($billingAccountValues | Where-Object { $_.properties.accountStatus -eq "Active" }).Count
+    if ($activeCount -eq 0) {
+        Write-Host "  [NOTE] None of the billing accounts above is Active. If this customer now buys" -ForegroundColor Yellow
+        Write-Host "         Azure through CSP, choose [C]." -ForegroundColor Yellow
         Write-Host ""
-        Write-Host "  [WARNING] This billing account is not Active (Status: $selectedStatus)." -ForegroundColor Yellow
-        $confirm = Read-Host "  Are you sure you want to proceed with this account? (Y/N) [default: N]"
-        if ([string]::IsNullOrWhiteSpace($confirm) -or ($confirm -ne "Y" -and $confirm -ne "y")) {
-            Write-Host "  Exiting. Please re-run and select a different account." -ForegroundColor Red
-            exit 1
-        }
     }
 
-    return $selection
+    # Loop until a valid selection is made. Returns $null when the operator chooses CSP.
+    while ($true) {
+        $userInput = Read-Host "  Select billing account to use (1-$accountCount, or C for CSP)"
+
+        if ($userInput -and $userInput.Trim() -ieq "C") {
+            Write-Host ""
+            Write-Host "  Selected: None - Cloud Solution Provider (CSP)" -ForegroundColor Green
+            return $null
+        }
+
+        $parsed = 0
+        if (-not ([int]::TryParse($userInput, [ref]$parsed) -and $parsed -ge 1 -and $parsed -le $accountCount)) {
+            Write-Host "  Invalid selection. Please enter a number between 1 and $accountCount, or C for CSP." -ForegroundColor Red
+            continue
+        }
+
+        $selection         = $billingAccountValues[$parsed - 1]
+        $selectedAgreement = $selection.properties.agreementType
+        $selectedStatus    = $selection.properties.accountStatus
+
+        Write-Host ""
+        Write-Host "  Selected: $($selection.properties.displayName)" -ForegroundColor Green
+        Write-Host "  Agreement: $selectedAgreement | Status: $selectedStatus" -ForegroundColor Green
+
+        # Warn if the selected account is not Active - but allow the operator to override.
+        # Declining returns to the picker (so CSP can still be chosen) instead of exiting.
+        if ($selectedStatus -ne "Active") {
+            Write-Host ""
+            Write-Host "  [WARNING] This billing account is not Active (Status: $selectedStatus)." -ForegroundColor Yellow
+            $confirm = Read-Host "  Are you sure you want to proceed with this account? (Y/N) [default: N]"
+            if ([string]::IsNullOrWhiteSpace($confirm) -or ($confirm -ne "Y" -and $confirm -ne "y")) {
+                Write-Host "  OK - choose another account, or C for CSP." -ForegroundColor Cyan
+                Write-Host ""
+                continue
+            }
+        }
+
+        return $selection
+    }
 }
 
 function Get-DetectedAgreementType {
@@ -822,12 +843,21 @@ try {
 
     # Let the operator explicitly pick which billing account to use.
     $selectedAccount = Select-BillingAccount -billingAccountValues $billingAccountValues
-    $enrolmentId = $selectedAccount.name
-    $agreementType = Get-DetectedAgreementType -billingAccountValues $selectedAccount
 
-    Write-Host ""
-    Write-Host "  [OK] Billing Account ID: $enrolmentId" -ForegroundColor Green
-    Write-Host "  [OK] Agreement Type (auto-detected): $agreementType" -ForegroundColor Green
+    if ($null -eq $selectedAccount) {
+        # Operator chose "None of these - CSP": same outcome as the manual CSP choice below.
+        $agreementType = "CSP"
+        Write-Host ""
+        Write-Host "  [OK] Agreement Type (selected): $agreementType - no billing account role will be assigned" -ForegroundColor Green
+    }
+    else {
+        $enrolmentId = $selectedAccount.name
+        $agreementType = Get-DetectedAgreementType -billingAccountValues $selectedAccount
+
+        Write-Host ""
+        Write-Host "  [OK] Billing Account ID: $enrolmentId" -ForegroundColor Green
+        Write-Host "  [OK] Agreement Type (auto-detected): $agreementType" -ForegroundColor Green
+    }
 }
 catch {
     Write-Host ""

@@ -19,7 +19,7 @@ This PowerShell script automates the setup and validation of permissions for onb
 
 ## Version Information
 
-- **Current version:** 1.2.8
+- **Current version:** 1.2.9
 - **Script files:** `Assign-AzureFinOpsRole.ps1` (and an identical `.txt` copy for environments that block `.ps1` downloads)
 - **Author:** Crayon (http://www.crayon.com)
 
@@ -139,7 +139,7 @@ The script requests the following Microsoft Graph scopes:
 
 3. The script will prompt for a specific tenant ID (optional — leave empty for default tenant).
 
-4. **Billing-first flow:** The script fetches and lists all billing accounts, then lets you select one. Agreement type is auto-detected from the selected billing account. Manual agreement type selection only appears as a fallback if billing accounts cannot be accessed (e.g. CSP tenants or missing billing permissions).
+4. **Billing-first flow:** The script fetches and lists all billing accounts, then lets you select one. Agreement type is auto-detected from the selected billing account. If the tenant buys Azure through CSP but still lists old EA/MCA accounts, choose **[C] None of these** in the picker. Manual agreement type selection only appears as a fallback if billing accounts cannot be accessed (e.g. CSP tenants or missing billing permissions).
 
 5. **Pre-flight permission checks:** Before creating anything, the script validates all required permissions:
    - Root management group access
@@ -245,7 +245,13 @@ Copy the `C:\Modules` folder to the bastion host and import them. Alternatively,
 
 ### Q: The script shows a billing account as "Deactivated" — can I still use it?
 
-**A:** The script will warn you and ask for confirmation. A deactivated billing account typically means the enrollment has expired or been migrated. If Microsoft migrated your EA to MCA, the old EA enrollment will show as deactivated — select the new MCA account instead.
+**A:** The script will warn you and ask for confirmation. A deactivated billing account typically means the enrollment has expired or been migrated. If Microsoft migrated your EA to MCA, the old EA enrollment will show as deactivated — select the new MCA account instead. If you decline, you return to the picker (v1.2.9+).
+
+---
+
+### Q: The customer buys Azure through CSP, but the script only lists old EA/MCA billing accounts — what do I pick?
+
+**A:** Choose **[C] None of these — this tenant buys Azure through CSP** (v1.2.9+). A CSP customer's billing account lives in the partner's tenant, so it never appears in this list; any EA/MCA accounts you see are leftovers from before the customer moved to CSP (usually shown as *Deactivated*). Picking one of them would register the wrong agreement type and try to assign a billing role on a dead account. Choosing **C** sets the agreement type to CSP and skips the billing account role, exactly like the manual CSP option. On versions before 1.2.9 there was no way to choose CSP here: update the script and re-run.
 
 ---
 
@@ -377,6 +383,14 @@ It **cannot** create, modify, or delete any Azure resources, subscriptions, or b
 ---
 
 ## Release Notes
+
+### Version 1.2.9
+
+#### CSP option in the billing account picker
+- The billing account picker now always offers **[C] None of these — this tenant buys Azure through CSP**
+- Previously the CSP option only appeared when billing accounts could not be fetched at all. A CSP customer whose tenant still lists old (deactivated) EA/MCA billing accounts was forced to pick a dead account (wrong agreement type, failing Enrollment Reader / Billing Account Reader assignment) or abort
+- Choosing **C** follows the same path as the manual CSP choice: agreement type CSP, no billing account role assignment
+- The picker now points out when none of the listed accounts is Active, and declining the "not Active" confirmation returns to the picker instead of exiting the script
 
 ### Version 1.2.8
 
